@@ -1,6 +1,7 @@
 """One fail-closed OCI launch attempt. No credentials or instance details are logged."""
 import base64
 import json
+import http.client
 import os
 import sys
 import time
@@ -18,7 +19,7 @@ STATE_PATH = 'state.json'
 GH_URL = 'https://api.github.com/repos/' + os.environ.get('GITHUB_REPOSITORY', '') + '/contents/' + STATE_PATH
 
 
-def gh_request(method, payload=None):
+def gh_request_once(method, payload=None):
     req = urllib.request.Request(GH_URL, method=method, headers={
         'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'],
         'Accept': 'application/vnd.github+json',
@@ -29,6 +30,23 @@ def gh_request(method, payload=None):
         return json.load(response)
 
 
+def gh_request(method, payload=None):
+    # Only retry state storage, never the launch. A PUT always keeps its
+    # original expected blob SHA, so it cannot overwrite a changed lock.
+    for delay in (2, 5, None):
+        try:
+            return gh_request_once(method, payload)
+        except urllib.error.HTTPError as error:
+            print(f'GitHub state {method}: HTTP {error.code}', flush=True)
+            if error.code not in (408, 500, 502, 503, 504) or delay is None:
+                raise
+        except (OSError, http.client.HTTPException) as error:
+            print(f'GitHub state {method}: {type(error).__name__}', flush=True)
+            if delay is None:
+                raise
+        time.sleep(delay)
+
+
 def get_state():
     response = gh_request('GET')
     return json.loads(base64.b64decode(response['content'])), response['sha']
@@ -36,8 +54,19 @@ def get_state():
 
 def put_state(state, sha):
     body = base64.b64encode(json.dumps(state, sort_keys=True).encode()).decode()
-    result = gh_request('PUT', {'message': 'Update launch safety state', 'content': body, 'sha': sha})
-    return result['content']['sha']
+    try:
+        result = gh_request('PUT', {'message': 'Update launch safety state', 'content': body, 'sha': sha})
+        return result['content']['sha']
+    except (OSError, http.client.HTTPException) as error:
+        # The commit may have succeeded even if GitHub lost its response.
+        # Only accept the exact intended state (including a unique pending token).
+        if isinstance(error, urllib.error.HTTPError) and error.code not in (408, 409, 422, 500, 502, 503, 504):
+            raise
+        current, current_sha = get_state()
+        if current != state:
+            raise
+        print('Verified saved state after an interrupted GitHub update.', flush=True)
+        return current_sha
 
 
 def all_results(call, *args, **kwargs):
@@ -50,13 +79,17 @@ def main():
         if time.time() < state.get('until', float('inf')):
             print('429 cooldown in effect; waiting for the next schedule.', flush=True)
             return 0
-        put_state({'status': 'idle'}, sha)
-        state, sha = get_state()
+        sha = put_state({'status': 'idle'}, sha)
+        state = {'status': 'idle'}
     if state.get('status') == 'created':
         print('Instance was already created. No further launch.')
         return 0
     if state.get('status') in ('pending', 'authentication_failed'):
-        print('Launch paused: safety state is ' + state['status'] + '; investigate before resuming.', flush=True)
+        message = 'Launch paused: safety state is ' + state['status'] + '. No OCI launch submitted. Check OCI inventory before resuming.'
+        print('::warning title=OCI launch paused::' + message, flush=True)
+        if os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                print('### OCI launch paused\n' + message, file=summary)
         return 0
     if state != {'status': 'idle'}:
         print('Unknown safety state; no launch will be submitted.', flush=True)
@@ -135,13 +168,13 @@ def main():
             print('429 rate limited. Backing off for at least 300 seconds.', flush=True)
             return 0
         if 'out of host capacity' in msg:
-            put_state({'status': 'idle'}, pending_sha)
             print('Out of host capacity.', flush=True)
+            put_state({'status': 'idle'}, pending_sha)
             return 10
         print('OCI rejected the launch or its outcome is uncertain. Safety lock remains pending.')
         return 1
+    print('Launch accepted. Inspect the OCI console for status and public IP.', flush=True)
     put_state({'status': 'created'}, pending_sha)
-    print('Launch accepted. Inspect the OCI console for status and public IP.')
     return 0
 
 
